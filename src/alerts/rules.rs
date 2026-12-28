@@ -57,6 +57,16 @@ pub fn rules_from_config(config: &crate::config::ThresholdsConfig) -> Vec<Thresh
             warning: config.postgres_failures_warning,
             critical: config.postgres_failures_critical,
         },
+        ThresholdRule {
+            metric: MetricKind::SystemdUnitState,
+            warning: config.systemd_unit_warning,
+            critical: config.systemd_unit_critical,
+        },
+        ThresholdRule {
+            metric: MetricKind::HttpProbeFailures,
+            warning: config.http_probe_warning,
+            critical: config.http_probe_critical,
+        },
     ]
 }
 

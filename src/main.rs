@@ -9,9 +9,11 @@ use guardian_rs::alerts::rules::rules_from_config;
 use guardian_rs::collectors::cpu::CpuCollector;
 use guardian_rs::collectors::disk::DiskCollector;
 use guardian_rs::collectors::docker::DockerCollector;
+use guardian_rs::collectors::http::HttpProbeCollector;
 use guardian_rs::collectors::memory::MemoryCollector;
 use guardian_rs::collectors::network::NetworkCollector;
 use guardian_rs::collectors::postgres::PostgresCollector;
+use guardian_rs::collectors::systemd::SystemdCollector;
 use guardian_rs::collectors::temperature::TemperatureCollector;
 use guardian_rs::collectors::Collector;
 use guardian_rs::config;
@@ -100,6 +102,25 @@ fn main() -> Result<()> {
         }
     } else {
         info!("PostgreSQL probe disabled");
+    }
+
+    // Unit state is read over D-Bus, never a shell. A unit listed here that
+    // systemd does not know reads as down rather than silent.
+    if config.systemd.enabled {
+        info!(
+            units = config.systemd.units.len(),
+            "systemd unit monitoring enabled"
+        );
+        collectors.push(Box::new(SystemdCollector::from_config(&config.systemd)));
+    } else {
+        info!("systemd collector disabled by configuration");
+    }
+
+    if config.http.enabled {
+        info!(targets = config.http.targets.len(), "HTTP probes enabled");
+        collectors.push(Box::new(HttpProbeCollector::from_config(&config.http)));
+    } else {
+        info!("HTTP probe collector disabled by configuration");
     }
     info!(count = collectors.len(), "Collectors initialized");
 

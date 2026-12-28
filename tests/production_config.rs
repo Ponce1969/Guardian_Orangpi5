@@ -57,6 +57,53 @@ fn the_shipped_configuration_loads_and_its_tasks_are_runnable() {
     );
     assert!(config.digest.enabled, "daily digest is enabled by default");
     assert_eq!(config.digest.daily_at, "08:00");
+
+    assert!(
+        config.systemd.enabled,
+        "the shipped configuration watches systemd units"
+    );
+    assert_eq!(
+        config.systemd.units.len(),
+        3,
+        "the shipped configuration watches three systemd units"
+    );
+    for unit in [
+        "docker.service",
+        "oranpi-backup-prune.timer",
+        "tailscaled.service",
+    ] {
+        assert!(
+            config.systemd.units.iter().any(|watched| watched == unit),
+            "the shipped configuration must watch {unit}"
+        );
+    }
+
+    assert!(
+        config.http.enabled,
+        "the shipped configuration probes HTTP endpoints"
+    );
+    assert_eq!(
+        config.http.targets.len(),
+        4,
+        "the shipped configuration probes four HTTP targets"
+    );
+    let target_names: Vec<&str> = config
+        .http
+        .targets
+        .iter()
+        .map(|target| target.name.as_str())
+        .collect();
+    for expected in [
+        "auditor-app",
+        "auditor-nginx",
+        "web-2r-frontend",
+        "blog-api",
+    ] {
+        assert!(
+            target_names.contains(&expected),
+            "the shipped configuration must probe http target {expected}"
+        );
+    }
 }
 
 #[test]

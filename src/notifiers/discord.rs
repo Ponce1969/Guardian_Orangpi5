@@ -90,6 +90,8 @@ impl MetricKind {
             Self::DockerUnhealthyContainers => "🐳",
             Self::DockerDiskUsed => "📦",
             Self::PostgresProbeFailures => "🐘",
+            Self::SystemdUnitState => "⚙️",
+            Self::HttpProbeFailures => "🔗",
         }
     }
 }

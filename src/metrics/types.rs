@@ -16,6 +16,8 @@ pub enum MetricKind {
     DockerUnhealthyContainers,
     DockerDiskUsed,
     PostgresProbeFailures,
+    SystemdUnitState,
+    HttpProbeFailures,
 }
 
 impl std::fmt::Display for MetricKind {
@@ -29,6 +31,8 @@ impl std::fmt::Display for MetricKind {
             Self::DockerUnhealthyContainers => write!(f, "docker_unhealthy_containers"),
             Self::DockerDiskUsed => write!(f, "docker_disk_used"),
             Self::PostgresProbeFailures => write!(f, "postgres_probe_failures"),
+            Self::SystemdUnitState => write!(f, "systemd_unit_state"),
+            Self::HttpProbeFailures => write!(f, "http_probe_failures"),
         }
     }
 }
@@ -50,6 +54,9 @@ impl MetricKind {
             Self::DockerUnhealthyContainers => "containers",
             Self::DockerDiskUsed => "GB",
             Self::PostgresProbeFailures => "failures",
+            // The value is a 0/1/2 state level, not a count; a unit would be noise.
+            Self::SystemdUnitState => "",
+            Self::HttpProbeFailures => "failures",
         }
     }
 
@@ -66,6 +73,8 @@ impl MetricKind {
             Self::DockerUnhealthyContainers => "Docker Unhealthy Containers",
             Self::DockerDiskUsed => "Docker Disk Used",
             Self::PostgresProbeFailures => "PostgreSQL Probe Failures",
+            Self::SystemdUnitState => "systemd Unit State",
+            Self::HttpProbeFailures => "HTTP Probe Failures",
         }
     }
 }
@@ -116,6 +125,11 @@ impl MetricSnapshot {
 /// alert message and the Discord embed each formatted it themselves and only one of
 /// them was fixed.
 pub fn unit_suffix(unit: &str) -> String {
+    // A dimension-less metric has no unit at all: without this guard an empty
+    // unit reads as alphabetic and the message grows a stray space.
+    if unit.is_empty() {
+        return String::new();
+    }
     if unit.chars().all(char::is_alphabetic) {
         format!(" {unit}")
     } else {
@@ -132,6 +146,21 @@ mod tests {
         assert_eq!(MetricKind::CpuUsage.to_string(), "cpu_usage");
         assert_eq!(MetricKind::DiskUsage.to_string(), "disk_usage");
         assert_eq!(MetricKind::Temperature.to_string(), "temperature");
+        assert_eq!(
+            MetricKind::SystemdUnitState.to_string(),
+            "systemd_unit_state"
+        );
+        assert_eq!(
+            MetricKind::HttpProbeFailures.to_string(),
+            "http_probe_failures"
+        );
+    }
+
+    #[test]
+    fn unit_suffix_leaves_an_empty_unit_out() {
+        assert_eq!(unit_suffix(""), "");
+        assert_eq!(unit_suffix("%"), "%");
+        assert_eq!(unit_suffix("failures"), " failures");
     }
 
     #[test]

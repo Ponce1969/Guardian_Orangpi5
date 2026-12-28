@@ -19,6 +19,12 @@ thresholds:
   disk_critical: 90
   temp_warning: 70
   temp_critical: 80
+  # systemd unit state level: 1 = transitioning, 2 = not active.
+  systemd_unit_warning: 1
+  systemd_unit_critical: 2
+  # Failed HTTP probes out of three attempts per cycle.
+  http_probe_warning: 2
+  http_probe_critical: 3
 
 # Reading the Docker socket makes the service user a member of the docker group,
 # which is root-equivalent, so a hardened host leaves this off.
@@ -29,6 +35,28 @@ notification:
   discord:
     enabled: true
     webhook_url_env: DISCORD_WEBHOOK_URL
+
+# Unit state is read through systemd's D-Bus API, never a shell.
+systemd:
+  enabled: true
+  units:
+    - docker.service
+    - oranpi-backup-prune.timer
+    - tailscaled.service
+
+# Endpoints probed with a plain GET; a redirect is not followed, so 3xx counts
+# as a mismatch. The alert identity is `name`, never the URL.
+http:
+  enabled: true
+  targets:
+    - name: auditor-app
+      url: "http://127.0.0.1:8550/"
+    - name: auditor-nginx
+      url: "http://127.0.0.1:8552/"
+    - name: web-2r-frontend
+      url: "http://127.0.0.1:4322/"
+    - name: blog-api
+      url: "http://127.0.0.1:8002/"
 
 # One entry per database to watch. `name` is what alerts say, so use the project.
 # `host` is explicit with no default on purpose: this decides a network destination,

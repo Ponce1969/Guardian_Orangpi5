@@ -1,17 +1,21 @@
 pub mod cpu;
 pub mod disk;
 pub mod docker;
+pub mod http;
 pub mod memory;
 pub mod network;
 pub mod postgres;
+pub mod systemd;
 pub mod temperature;
 
 pub use cpu::CpuCollector;
 pub use disk::DiskCollector;
 pub use docker::DockerCollector;
+pub use http::HttpProbeCollector;
 pub use memory::MemoryCollector;
 pub use network::NetworkCollector;
 pub use postgres::PostgresCollector;
+pub use systemd::SystemdCollector;
 pub use temperature::TemperatureCollector;
 
 use async_trait::async_trait;

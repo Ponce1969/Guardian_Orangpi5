@@ -70,6 +70,55 @@ pub struct GuardianConfig {
     /// default unless explicitly opted out with `digest.enabled: false`.
     #[serde(default)]
     pub digest: DigestConfig,
+    /// systemd unit monitoring. An absent section means disabled.
+    #[serde(default)]
+    pub systemd: SystemdConfig,
+    /// HTTP endpoint probes. An absent section means disabled.
+    #[serde(default)]
+    pub http: HttpConfig,
+}
+
+/// systemd unit monitoring.
+///
+/// The collector reads `ActiveState` through systemd's D-Bus API, never through a
+/// shell: `AGENTS.md` forbids shell execution inside collectors.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SystemdConfig {
+    /// Whether the systemd collector runs at all.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Units to watch, by unit name (for example `docker.service`).
+    #[serde(default)]
+    pub units: Vec<String>,
+}
+
+/// HTTP endpoint probes.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Whether the HTTP probe collector runs at all.
+    #[serde(default)]
+    pub enabled: bool,
+    /// One entry per endpoint to probe.
+    #[serde(default)]
+    pub targets: Vec<HttpTargetConfig>,
+}
+
+/// One endpoint to probe.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTargetConfig {
+    /// What alerts call this endpoint. Unique across targets.
+    pub name: String,
+    /// Absolute `http://` or `https://` URL. Never copied into a metric label.
+    pub url: String,
+    /// Status code that means the endpoint is healthy.
+    #[serde(default = "default_http_expected_status")]
+    pub expected_status: u16,
+    /// Deadline for one probe attempt, in seconds.
+    #[serde(default = "default_http_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
 /// Daily human liveness digest configuration (`I4.2`).
@@ -92,6 +141,37 @@ fn default_digest_enabled() -> bool {
 
 fn default_digest_daily_at() -> String {
     "08:00".to_string()
+}
+
+/// Status code an HTTP probe expects when the configuration does not say.
+fn default_http_expected_status() -> u16 {
+    200
+}
+
+/// Deadline for one HTTP probe attempt, in seconds.
+fn default_http_timeout_secs() -> u64 {
+    5
+}
+
+/// Default warning level for a systemd unit: transitional, not yet active.
+fn default_systemd_unit_warning() -> f64 {
+    1.0
+}
+
+/// Default critical level for a systemd unit: not active at all.
+fn default_systemd_unit_critical() -> f64 {
+    2.0
+}
+
+/// Default warning for failed HTTP probes. One failed probe out of three is
+/// absorbed on purpose, like the PostgreSQL probe.
+fn default_http_probe_warning() -> f64 {
+    2.0
+}
+
+/// Default critical for failed HTTP probes: every probe failed.
+fn default_http_probe_critical() -> f64 {
+    3.0
 }
 
 impl Default for DigestConfig {
@@ -330,6 +410,18 @@ pub struct ThresholdsConfig {
     /// Failed PostgreSQL probes that trigger a critical alert.
     #[serde(default = "default_postgres_failures_critical")]
     pub postgres_failures_critical: f64,
+    /// systemd unit state level that triggers a warning alert.
+    #[serde(default = "default_systemd_unit_warning")]
+    pub systemd_unit_warning: f64,
+    /// systemd unit state level that triggers a critical alert.
+    #[serde(default = "default_systemd_unit_critical")]
+    pub systemd_unit_critical: f64,
+    /// Failed HTTP probes that trigger a warning alert.
+    #[serde(default = "default_http_probe_warning")]
+    pub http_probe_warning: f64,
+    /// Failed HTTP probes that trigger a critical alert.
+    #[serde(default = "default_http_probe_critical")]
+    pub http_probe_critical: f64,
 }
 
 /// Default connect timeout for a single probe, in seconds.
@@ -529,6 +621,55 @@ fn validate_safe_identifier(field: &str, value: &str) -> Result<(), ConfigError>
     Ok(())
 }
 
+/// Extract the host part of an authority (`user@host:port`, `[::1]:8080`).
+fn http_authority_host(authority: &str) -> &str {
+    let after_userinfo = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if let Some(bracketed) = after_userinfo.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        after_userinfo.split(':').next().unwrap_or("")
+    }
+}
+
+/// An HTTP probe target must be an absolute `http://` or `https://` URL with a host.
+///
+/// The check is deliberately narrow: the URL goes to a request, and a target that
+/// only fails at runtime would be a monitor that starts and silently probes nothing.
+fn validate_http_target_url(name: &str, raw: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed != raw || raw.chars().any(char::is_whitespace) || raw.chars().any(char::is_control) {
+        return Err(ConfigError::Invalid {
+            details: format!(
+                "http target {name:?}: url must not contain whitespace or control characters"
+            ),
+        });
+    }
+
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(ConfigError::Invalid {
+            details: format!("http target {name:?}: url must start with http:// or https://"),
+        });
+    };
+
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(ConfigError::Invalid {
+            details: format!("http target {name:?}: url scheme {scheme:?} must be http or https"),
+        });
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if http_authority_host(authority).is_empty() {
+        return Err(ConfigError::Invalid {
+            details: format!("http target {name:?}: url must name a host"),
+        });
+    }
+
+    Ok(())
+}
+
 fn validate_threshold_pair(
     name: &str,
     warning: f64,
@@ -615,6 +756,20 @@ fn validate_thresholds(thresholds: &ThresholdsConfig) -> Result<(), ConfigError>
         "postgres_failures",
         thresholds.postgres_failures_warning,
         thresholds.postgres_failures_critical,
+        false,
+        false,
+    )?;
+    validate_threshold_pair(
+        "systemd_unit",
+        thresholds.systemd_unit_warning,
+        thresholds.systemd_unit_critical,
+        false,
+        false,
+    )?;
+    validate_threshold_pair(
+        "http_probe",
+        thresholds.http_probe_warning,
+        thresholds.http_probe_critical,
         false,
         false,
     )?;
@@ -761,6 +916,61 @@ pub fn load(path: &str) -> Result<GuardianConfig, ConfigError> {
                 });
             }
             instance.resolved_password = Some(password);
+        }
+    }
+
+    // Asking for systemd monitoring and naming nothing to watch would start a
+    // daemon that reports healthy while the units went unwatched.
+    if config.systemd.enabled {
+        if config.systemd.units.is_empty() {
+            return Err(ConfigError::Invalid {
+                details: "systemd.enabled is true but systemd.units is empty".to_string(),
+            });
+        }
+
+        let mut seen: HashSet<&str> = HashSet::new();
+        for unit in &config.systemd.units {
+            validate_safe_identifier("systemd unit", unit)?;
+            if !seen.insert(unit.as_str()) {
+                return Err(ConfigError::Invalid {
+                    details: format!("systemd unit {unit:?} is declared twice"),
+                });
+            }
+        }
+    }
+
+    if config.http.enabled {
+        if config.http.targets.is_empty() {
+            return Err(ConfigError::Invalid {
+                details: "http.enabled is true but http.targets is empty".to_string(),
+            });
+        }
+
+        let mut names: HashSet<&str> = HashSet::new();
+        for target in &config.http.targets {
+            validate_safe_identifier("http target name", &target.name)?;
+            if !names.insert(target.name.as_str()) {
+                return Err(ConfigError::Invalid {
+                    details: format!("http target {:?} is declared twice", target.name),
+                });
+            }
+            validate_http_target_url(&target.name, &target.url)?;
+            if !(100..=599).contains(&target.expected_status) {
+                return Err(ConfigError::Invalid {
+                    details: format!(
+                        "http target {:?}: expected_status {} is not an HTTP status code",
+                        target.name, target.expected_status
+                    ),
+                });
+            }
+            if target.timeout_secs == 0 {
+                return Err(ConfigError::Invalid {
+                    details: format!(
+                        "http target {:?}: timeout_secs must be greater than zero",
+                        target.name
+                    ),
+                });
+            }
         }
     }
 
@@ -1415,5 +1625,112 @@ postgres:
         );
 
         std::env::remove_var(VAR);
+    }
+
+    #[test]
+    fn systemd_enabled_without_units_is_rejected() {
+        let yaml = format!("{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units: []\n");
+
+        let error = load_from_temp(&yaml).expect_err("empty systemd.units must be fatal");
+
+        assert!(error.to_string().contains("units"), "error was: {error}");
+    }
+
+    #[test]
+    fn duplicate_systemd_units_are_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units:\n    - docker.service\n    - docker.service\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a duplicate unit must be fatal");
+
+        assert!(error.to_string().contains("twice"), "error was: {error}");
+    }
+
+    #[test]
+    fn http_enabled_without_targets_is_rejected() {
+        let yaml = format!("{LEGACY_YAML}\nhttp:\n  enabled: true\n  targets: []\n");
+
+        let error = load_from_temp(&yaml).expect_err("empty http.targets must be fatal");
+
+        assert!(error.to_string().contains("targets"), "error was: {error}");
+    }
+
+    #[test]
+    fn duplicate_http_target_names_are_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nhttp:\n  enabled: true\n  targets:\n    - name: app\n      url: \"http://127.0.0.1:8550/\"\n    - name: app\n      url: \"http://127.0.0.1:8552/\"\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a duplicate target name must be fatal");
+
+        assert!(error.to_string().contains("twice"), "error was: {error}");
+    }
+
+    #[test]
+    fn http_target_urls_without_http_scheme_or_host_are_rejected() {
+        for invalid in ["ftp://x/", "http://", "127.0.0.1:8550/health"] {
+            let yaml = format!(
+                "{LEGACY_YAML}\nhttp:\n  enabled: true\n  targets:\n    - name: bad\n      url: {invalid:?}\n"
+            );
+
+            let error =
+                load_from_temp(&yaml).expect_err(&format!("url {invalid:?} must fail the load"));
+
+            assert!(
+                error.to_string().contains("url"),
+                "error must mention the url for {invalid:?}, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_expected_status_outside_http_range_is_rejected() {
+        for status in [99, 600] {
+            let yaml = format!(
+                "{LEGACY_YAML}\nhttp:\n  enabled: true\n  targets:\n    - name: app\n      url: \"http://127.0.0.1:8550/\"\n      expected_status: {status}\n"
+            );
+
+            let error =
+                load_from_temp(&yaml).expect_err("an out-of-range expected_status must be fatal");
+
+            assert!(
+                error.to_string().contains("expected_status"),
+                "error was: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_zero_timeout_is_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nhttp:\n  enabled: true\n  targets:\n    - name: app\n      url: \"http://127.0.0.1:8550/\"\n      timeout_secs: 0\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("timeout_secs: 0 must be fatal");
+
+        assert!(
+            error.to_string().contains("timeout_secs"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn systemd_and_http_blocks_load_and_default_the_optional_fields() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units:\n    - docker.service\nhttp:\n  enabled: true\n  targets:\n    - name: auditor-app\n      url: \"http://127.0.0.1:8550/\"\n"
+        );
+
+        let config = load_from_temp(&yaml).expect("valid systemd and http blocks load");
+
+        assert!(config.systemd.enabled);
+        assert_eq!(config.systemd.units, vec!["docker.service".to_string()]);
+        assert!(config.http.enabled);
+        assert_eq!(config.http.targets.len(), 1);
+        let target = &config.http.targets[0];
+        assert_eq!(target.name, "auditor-app");
+        assert_eq!(target.url, "http://127.0.0.1:8550/");
+        assert_eq!(target.expected_status, 200);
+        assert_eq!(target.timeout_secs, 5);
     }
 }
