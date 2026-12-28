@@ -25,6 +25,9 @@ thresholds:
   # Failed HTTP probes out of three attempts per cycle.
   http_probe_warning: 2
   http_probe_critical: 3
+  # Age in hours of the newest backup artifact. A daily backup runs every 24h.
+  backup_age_warning: 26
+  backup_age_critical: 50
 
 # Reading the Docker socket makes the service user a member of the docker group,
 # which is root-equivalent, so a hardened host leaves this off.
@@ -57,6 +60,30 @@ http:
       url: "http://127.0.0.1:4322/"
     - name: blog-api
       url: "http://127.0.0.1:8002/"
+
+# Backup freshness: read-only observation of what the backups already wrote.
+# A source with no matching artifact or an unreadable directory reports 8760h.
+backups:
+  enabled: true
+  sources:
+    - name: guardian-postgres
+      directory: /var/backups/guardianrs/postgres
+      suffix: .dump
+    - name: oranpi-bookgraph
+      directory: /var/backups/oranpi/bookgraph/graph
+      suffix: .meta.json
+    - name: oranpi-nutricion-primary
+      directory: /var/backups/oranpi/nutricion_ayuda/primary
+      suffix: .meta.json
+    - name: oranpi-nutricion-engram
+      directory: /var/backups/oranpi/nutricion_ayuda/engram
+      suffix: .meta.json
+    - name: oranpi-pedidos
+      directory: /var/backups/oranpi/pedidos_multi/primary
+      suffix: .meta.json
+    - name: oranpi-web-2r
+      directory: /var/backups/oranpi/web_2r/primary
+      suffix: .meta.json
 
 # One entry per database to watch. `name` is what alerts say, so use the project.
 # `host` is explicit with no default on purpose: this decides a network destination,

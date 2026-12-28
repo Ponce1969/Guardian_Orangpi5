@@ -92,6 +92,7 @@ impl MetricKind {
             Self::PostgresProbeFailures => "🐘",
             Self::SystemdUnitState => "⚙️",
             Self::HttpProbeFailures => "🔗",
+            Self::BackupAgeHours => "🗄️",
         }
     }
 }

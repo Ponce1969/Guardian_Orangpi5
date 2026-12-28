@@ -67,6 +67,11 @@ pub fn rules_from_config(config: &crate::config::ThresholdsConfig) -> Vec<Thresh
             warning: config.http_probe_warning,
             critical: config.http_probe_critical,
         },
+        ThresholdRule {
+            metric: MetricKind::BackupAgeHours,
+            warning: config.backup_age_warning,
+            critical: config.backup_age_critical,
+        },
     ]
 }
 

@@ -18,6 +18,7 @@ pub enum MetricKind {
     PostgresProbeFailures,
     SystemdUnitState,
     HttpProbeFailures,
+    BackupAgeHours,
 }
 
 impl std::fmt::Display for MetricKind {
@@ -33,6 +34,7 @@ impl std::fmt::Display for MetricKind {
             Self::PostgresProbeFailures => write!(f, "postgres_probe_failures"),
             Self::SystemdUnitState => write!(f, "systemd_unit_state"),
             Self::HttpProbeFailures => write!(f, "http_probe_failures"),
+            Self::BackupAgeHours => write!(f, "backup_age_hours"),
         }
     }
 }
@@ -57,6 +59,7 @@ impl MetricKind {
             // The value is a 0/1/2 state level, not a count; a unit would be noise.
             Self::SystemdUnitState => "",
             Self::HttpProbeFailures => "failures",
+            Self::BackupAgeHours => "hours",
         }
     }
 
@@ -75,6 +78,7 @@ impl MetricKind {
             Self::PostgresProbeFailures => "PostgreSQL Probe Failures",
             Self::SystemdUnitState => "systemd Unit State",
             Self::HttpProbeFailures => "HTTP Probe Failures",
+            Self::BackupAgeHours => "Backup Age",
         }
     }
 }
@@ -154,6 +158,7 @@ mod tests {
             MetricKind::HttpProbeFailures.to_string(),
             "http_probe_failures"
         );
+        assert_eq!(MetricKind::BackupAgeHours.to_string(), "backup_age_hours");
     }
 
     #[test]

@@ -64,6 +64,16 @@ alerta. Éxito = el código de estado es igual a `expected_status`; error de
 transporte o timeout = fallo. No sigue redirecciones. Umbrales `http_probe_warning`
 (2.0) y `http_probe_critical` (3.0).
 
+**S10.** Frescura de backups (concreta S3). `backups.enabled: true` con
+`backups.sources: [{name, directory, suffix}]`; `enabled` con lista vacía, nombre
+repetido, `name` no seguro, `directory` no absoluto, `suffix` vacío o con `/` o
+controles son error de arranque. Métrica `backup_age_hours`, una por fuente,
+`instance` = nombre de la fuente y `state` = `ok` o `missing`; valor = horas desde
+la mtime del archivo más nuevo de `directory` cuyo nombre termina en `suffix`, y
+8760 (un año) si no hay archivo o el directorio no se puede leer. Umbrales
+`backup_age_warning` (26.0) y `backup_age_critical` (50.0). El colector es
+read-only: no hace dump, no rota, no ejecuta shell y no bloquea el runtime.
+
 **S7.** El equipo muerto no se lleva la recuperación. El usuario pregunta: "el dico puede
 romperse es algo natural y perdemos todo ?" La frase de recuperación, la credencial del
 destino y el runbook de restauración viven fuera del Pi, y la alarma de "los backups se
@@ -76,7 +86,7 @@ detuvieron" se dispara desde fuera del Pi, porque Guardian muere con el equipo.
 | T1 | S1, S8 | inline | Colector `systemd` por D-Bus (no shell): `systemd_unit_state` por unit vigilado |
 | T2 | S1, S9 | inline | Colector `http`: `http_probe_failures` por target, 3 intentos con corte al primer éxito |
 | T3 | S2 | inline | Decidir privilegio del socket, `docker.enabled: true`, unit y el test de producción que afirma lo contrario |
-| T4 | S3 | inline | Colector de frescura: edad del artefacto verificado más nuevo de los dos directorios |
+| T4 | S3, S10 | inline | Colector `backups`: `backup_age_hours` por fuente (6 fuentes del Pi), sin dump ni rotación propios |
 | T5 | S3 | inline | Fallo del timer de prune como alerta; agregar en repo B el timer de backup que hoy no existe |
 | T6 | S4, S7 | inline | Off-site con `restic` sobre B2 nativo (sin `rclone`): repo cifrado + retención + timer systemd + ping a dead-man switch externo + kit de recuperación fuera del Pi |
 | T7 | S5 | inline | Estado JSON/Prometheus en localhost y silencios con vencimiento |
@@ -149,6 +159,14 @@ guardianrs` y no se pudo leer sin `sudo` (pide contraseña), así que su tamaño
 pendiente de confirmar en el host. Con 8.9M el peso no es obstáculo para B2 (10 GB)
 ni para Drive (15 GB); Google Drive con una cuenta sin uso es alternativa válida si
 B2 se cae por tarjeta.
+
+**L10** (decisión de diseño, no pedida explícitamente): S10 usa `suffix` y no glob
+para no sumar un crate de patrones: guardianrs escribe `.dump` y oranpi escribe
+`.meta.json` por último; el valor 8760 (= un año) para una fuente faltante entra
+como crítico con los umbrales por defecto y no necesita un `Option`. Requisito
+operativo que el código no puede resolver: el usuario `guardianrs` no puede leer
+`/var/backups/oranpi` (0700 gonzalo), así que o se le da ACL de lectura en el Pi o
+esa fuente reporta 8760 y alerta — y `oranpi` hoy no tiene timer de backup (T5).
 
 **L9** (decisión de diseño, no pedida explícitamente): S8 y S9 fijan el contrato de
 T1 y T2. systemd se lee por D-Bus (`zbus`, dependencia sólo para

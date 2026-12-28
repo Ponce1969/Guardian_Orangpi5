@@ -1,3 +1,4 @@
+pub mod backups;
 pub mod cpu;
 pub mod disk;
 pub mod docker;
@@ -8,6 +9,7 @@ pub mod postgres;
 pub mod systemd;
 pub mod temperature;
 
+pub use backups::BackupCollector;
 pub use cpu::CpuCollector;
 pub use disk::DiskCollector;
 pub use docker::DockerCollector;

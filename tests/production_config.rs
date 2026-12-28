@@ -104,6 +104,20 @@ fn the_shipped_configuration_loads_and_its_tasks_are_runnable() {
             "the shipped configuration must probe http target {expected}"
         );
     }
+
+    assert!(
+        config.backups.enabled,
+        "the shipped configuration monitors backup freshness"
+    );
+    assert_eq!(
+        config.backups.sources.len(),
+        6,
+        "the shipped configuration watches six backup sources"
+    );
+    assert_eq!(
+        config.backups.sources[0].name, "guardian-postgres",
+        "the first shipped backup source is the PostgreSQL dump"
+    );
 }
 
 #[test]

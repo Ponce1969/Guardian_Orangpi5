@@ -6,6 +6,7 @@ use tracing::{error, info};
 
 use guardian_rs::alerts::engine::AlertEngine;
 use guardian_rs::alerts::rules::rules_from_config;
+use guardian_rs::collectors::backups::BackupCollector;
 use guardian_rs::collectors::cpu::CpuCollector;
 use guardian_rs::collectors::disk::DiskCollector;
 use guardian_rs::collectors::docker::DockerCollector;
@@ -121,6 +122,16 @@ fn main() -> Result<()> {
         collectors.push(Box::new(HttpProbeCollector::from_config(&config.http)));
     } else {
         info!("HTTP probe collector disabled by configuration");
+    }
+
+    if config.backups.enabled {
+        info!(
+            sources = config.backups.sources.len(),
+            "backup freshness monitoring enabled"
+        );
+        collectors.push(Box::new(BackupCollector::from_config(&config.backups)));
+    } else {
+        info!("backup freshness collector disabled by configuration");
     }
     info!(count = collectors.len(), "Collectors initialized");
 

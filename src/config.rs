@@ -76,6 +76,9 @@ pub struct GuardianConfig {
     /// HTTP endpoint probes. An absent section means disabled.
     #[serde(default)]
     pub http: HttpConfig,
+    /// Backup freshness monitoring. An absent section means disabled.
+    #[serde(default)]
+    pub backups: BackupsConfig,
 }
 
 /// systemd unit monitoring.
@@ -119,6 +122,33 @@ pub struct HttpTargetConfig {
     /// Deadline for one probe attempt, in seconds.
     #[serde(default = "default_http_timeout_secs")]
     pub timeout_secs: u64,
+}
+
+/// Backup freshness monitoring.
+///
+/// The collector only reads directory metadata: it never dumps, rotates or runs a
+/// shell.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BackupsConfig {
+    /// Whether the backup freshness collector runs at all.
+    #[serde(default)]
+    pub enabled: bool,
+    /// One entry per backup directory to watch.
+    #[serde(default)]
+    pub sources: Vec<BackupSourceConfig>,
+}
+
+/// One backup directory to watch.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSourceConfig {
+    /// What alerts call this source. Unique across sources.
+    pub name: String,
+    /// Absolute directory holding the backup artifacts.
+    pub directory: String,
+    /// Filename suffix identifying a complete artifact (for example `.dump`).
+    pub suffix: String,
 }
 
 /// Daily human liveness digest configuration (`I4.2`).
@@ -172,6 +202,17 @@ fn default_http_probe_warning() -> f64 {
 /// Default critical for failed HTTP probes: every probe failed.
 fn default_http_probe_critical() -> f64 {
     3.0
+}
+
+/// Default warning for backup age in hours: a daily backup runs every 24h, so
+/// 26h catches one missed run with a little margin.
+fn default_backup_age_warning() -> f64 {
+    26.0
+}
+
+/// Default critical for backup age in hours: two missed daily runs.
+fn default_backup_age_critical() -> f64 {
+    50.0
 }
 
 impl Default for DigestConfig {
@@ -422,6 +463,12 @@ pub struct ThresholdsConfig {
     /// Failed HTTP probes that trigger a critical alert.
     #[serde(default = "default_http_probe_critical")]
     pub http_probe_critical: f64,
+    /// Age in hours of the newest backup that triggers a warning alert.
+    #[serde(default = "default_backup_age_warning")]
+    pub backup_age_warning: f64,
+    /// Age in hours of the newest backup that triggers a critical alert.
+    #[serde(default = "default_backup_age_critical")]
+    pub backup_age_critical: f64,
 }
 
 /// Default connect timeout for a single probe, in seconds.
@@ -773,6 +820,13 @@ fn validate_thresholds(thresholds: &ThresholdsConfig) -> Result<(), ConfigError>
         false,
         false,
     )?;
+    validate_threshold_pair(
+        "backup_age",
+        thresholds.backup_age_warning,
+        thresholds.backup_age_critical,
+        false,
+        false,
+    )?;
     Ok(())
 }
 
@@ -968,6 +1022,45 @@ pub fn load(path: &str) -> Result<GuardianConfig, ConfigError> {
                     details: format!(
                         "http target {:?}: timeout_secs must be greater than zero",
                         target.name
+                    ),
+                });
+            }
+        }
+    }
+
+    if config.backups.enabled {
+        if config.backups.sources.is_empty() {
+            return Err(ConfigError::Invalid {
+                details: "backups.enabled is true but backups.sources is empty".to_string(),
+            });
+        }
+
+        let mut names: HashSet<&str> = HashSet::new();
+        for source in &config.backups.sources {
+            validate_safe_identifier("backup source name", &source.name)?;
+            if !names.insert(source.name.as_str()) {
+                return Err(ConfigError::Invalid {
+                    details: format!("backup source {:?} is declared twice", source.name),
+                });
+            }
+            if !source.directory.starts_with('/') || source.directory.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid {
+                    details: format!(
+                        "backup source {:?}: directory {:?} must be absolute and free of control characters",
+                        source.name, source.directory
+                    ),
+                });
+            }
+            if source.suffix.is_empty()
+                || source.suffix.contains('/')
+                || source.suffix.contains('\\')
+                || source.suffix.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Invalid {
+                    details: format!(
+                        "backup source {:?}: suffix {:?} must be non-empty and free of path separators and control characters",
+                        source.name, source.suffix
                     ),
                 });
             }
@@ -1732,5 +1825,95 @@ postgres:
         assert_eq!(target.url, "http://127.0.0.1:8550/");
         assert_eq!(target.expected_status, 200);
         assert_eq!(target.timeout_secs, 5);
+    }
+
+    #[test]
+    fn backups_enabled_without_sources_is_rejected() {
+        let yaml = format!("{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources: []\n");
+
+        let error = load_from_temp(&yaml).expect_err("empty backups.sources must be fatal");
+
+        assert!(error.to_string().contains("sources"), "error was: {error}");
+    }
+
+    #[test]
+    fn duplicate_backup_source_names_are_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources:\n    - name: guardian-postgres\n      directory: /var/backups/guardianrs/postgres\n      suffix: .dump\n    - name: guardian-postgres\n      directory: /var/backups/other\n      suffix: .dump\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a duplicate source name must be fatal");
+
+        assert!(error.to_string().contains("twice"), "error was: {error}");
+    }
+
+    #[test]
+    fn a_relative_backup_directory_is_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources:\n    - name: guardian-postgres\n      directory: var/backups/guardianrs/postgres\n      suffix: .dump\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a relative directory must be fatal");
+
+        assert!(
+            error.to_string().contains("directory"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn an_empty_backup_suffix_is_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources:\n    - name: guardian-postgres\n      directory: /var/backups/guardianrs/postgres\n      suffix: ''\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("an empty suffix must be fatal");
+
+        assert!(error.to_string().contains("suffix"), "error was: {error}");
+    }
+
+    #[test]
+    fn backup_suffix_with_path_separator_is_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources:\n    - name: guardian-postgres\n      directory: /var/backups/guardianrs/postgres\n      suffix: ../.dump\n"
+        );
+
+        let error =
+            load_from_temp(&yaml).expect_err("a suffix with a path separator must be fatal");
+
+        assert!(error.to_string().contains("suffix"), "error was: {error}");
+    }
+
+    #[test]
+    fn backups_block_loads_and_defaults_the_thresholds() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nbackups:\n  enabled: true\n  sources:\n    - name: guardian-postgres\n      directory: /var/backups/guardianrs/postgres\n      suffix: .dump\n"
+        );
+
+        let config = load_from_temp(&yaml).expect("a valid backups block loads");
+
+        assert!(config.backups.enabled);
+        assert_eq!(config.backups.sources.len(), 1);
+        let source = &config.backups.sources[0];
+        assert_eq!(source.name, "guardian-postgres");
+        assert_eq!(source.directory, "/var/backups/guardianrs/postgres");
+        assert_eq!(source.suffix, ".dump");
+        assert_eq!(config.thresholds.backup_age_warning, 26.0);
+        assert_eq!(config.thresholds.backup_age_critical, 50.0);
+    }
+
+    #[test]
+    fn inverted_backup_age_thresholds_are_rejected() {
+        let yaml = LEGACY_YAML.replace(
+            "  temp_critical: 80",
+            "  temp_critical: 80\n  backup_age_warning: 60\n  backup_age_critical: 50",
+        );
+
+        let error = load_from_temp(&yaml).expect_err("inverted backup age thresholds must fail");
+
+        assert!(
+            error.to_string().contains("backup_age"),
+            "error was: {error}"
+        );
     }
 }
