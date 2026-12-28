@@ -84,6 +84,15 @@ backups:
     - name: oranpi-web-2r
       directory: /var/backups/oranpi/web_2r/primary
       suffix: .meta.json
+    - name: oranpi-bot-discord
+      directory: /var/backups/oranpi/bot_discord/primary
+      suffix: .meta.json
+    - name: oranpi-blog-profesional
+      directory: /var/backups/oranpi/blog_profesional/primary
+      suffix: .meta.json
+    - name: oranpi-agente-oriental
+      directory: /var/backups/oranpi/agente_oriental/primary
+      suffix: .meta.json
 
 # One entry per database to watch. `name` is what alerts say, so use the project.
 # `host` is explicit with no default on purpose: this decides a network destination,

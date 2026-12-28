@@ -111,13 +111,27 @@ fn the_shipped_configuration_loads_and_its_tasks_are_runnable() {
     );
     assert_eq!(
         config.backups.sources.len(),
-        6,
-        "the shipped configuration watches six backup sources"
+        9,
+        "the shipped configuration watches nine backup sources"
     );
     assert_eq!(
         config.backups.sources[0].name, "guardian-postgres",
         "the first shipped backup source is the PostgreSQL dump"
     );
+    for expected in [
+        "oranpi-bot-discord",
+        "oranpi-blog-profesional",
+        "oranpi-agente-oriental",
+    ] {
+        assert!(
+            config
+                .backups
+                .sources
+                .iter()
+                .any(|source| source.name == expected),
+            "the shipped configuration must watch backup source {expected}"
+        );
+    }
 }
 
 #[test]
