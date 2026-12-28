@@ -74,6 +74,14 @@ la mtime del archivo más nuevo de `directory` cuyo nombre termina en `suffix`, 
 `backup_age_warning` (26.0) y `backup_age_critical` (50.0). El colector es
 read-only: no hace dump, no rota, no ejecuta shell y no bloquea el runtime.
 
+**S11.** Falla del oneshot de prune (concreta S3). `systemd.result_units: [<unit>...]`
+vigila la propiedad `Result` de units oneshot: 0 si `success`, 2 si cualquier otro
+valor (por ejemplo `exit-code`), `state` = `Result` crudo e `instance` = nombre del
+unit; D-Bus ilegible → 2 y `state` = `unknown`. `enabled` con `units` y
+`result_units` ambas vacías es error, y un unit repetido en cualquiera de las dos
+listas (o en las dos) es error. `configs/guardian.yaml` vigila
+`oranpi-backup-prune.service` y `oranpi-backup.service`.
+
 **S7.** El equipo muerto no se lleva la recuperación. El usuario pregunta: "el dico puede
 romperse es algo natural y perdemos todo ?" La frase de recuperación, la credencial del
 destino y el runbook de restauración viven fuera del Pi, y la alarma de "los backups se
@@ -91,6 +99,7 @@ detuvieron" se dispara desde fuera del Pi, porque Guardian muere con el equipo.
 | T6 | S4, S7 | inline | Off-site con `restic` sobre B2 nativo (sin `rclone`): repo cifrado + retención + timer systemd + ping a dead-man switch externo + kit de recuperación fuera del Pi |
 | T7 | S5 | inline | Estado JSON/Prometheus en localhost y silencios con vencimiento |
 | T8 | S6 | inline | Backups de Neo4j/SQLite: Guardian observa, repo B conserva el runner |
+| T9 | S11 | inline | `systemd.result_units`: `Result` de los oneshot (`oranpi-backup.service`, `oranpi-backup-prune.service`) como alerta |
 
 ## Log
 
@@ -159,6 +168,14 @@ guardianrs` y no se pudo leer sin `sudo` (pide contraseña), así que su tamaño
 pendiente de confirmar en el host. Con 8.9M el peso no es obstáculo para B2 (10 GB)
 ni para Drive (15 GB); Google Drive con una cuenta sin uso es alternativa válida si
 B2 se cae por tarjeta.
+
+**L11** (decisión de diseño, no pedida explícitamente): `Result` se vigila en una
+lista aparte (`result_units`) en vez de cambiar `units` de strings a objetos, para
+que la config existente siga cargando; reusa `systemd_unit_state` (misma regla,
+mismo umbral 2.0, misma identidad `instance`), así un fence del oneshot es crítico
+sin una métrica nueva. Un timer `active` no dice si el oneshot falló: por eso hace
+falta esto, y `oranpi-backup.service` entra también para que una noche sin backup
+alerte en minutos y no a las 26 h.
 
 **L10** (decisión de diseño, no pedida explícitamente): S10 usa `suffix` y no glob
 para no sumar un crate de patrones: guardianrs escribe `.dump` y oranpi escribe

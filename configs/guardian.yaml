@@ -46,6 +46,10 @@ systemd:
     - docker.service
     - oranpi-backup-prune.timer
     - tailscaled.service
+  # A timer stays active even when its oneshot failed, so watch `Result` too.
+  result_units:
+    - oranpi-backup-prune.service
+    - oranpi-backup.service
 
 # Endpoints probed with a plain GET; a redirect is not followed, so 3xx counts
 # as a mismatch. The alert identity is `name`, never the URL.

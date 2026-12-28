@@ -94,6 +94,12 @@ pub struct SystemdConfig {
     /// Units to watch, by unit name (for example `docker.service`).
     #[serde(default)]
     pub units: Vec<String>,
+    /// Oneshot units whose `Result` property is watched instead of `ActiveState`.
+    ///
+    /// A failed oneshot transitions back to `inactive` and its timer stays active,
+    /// so `ActiveState` cannot tell a successful run from a failed one.
+    #[serde(default)]
+    pub result_units: Vec<String>,
 }
 
 /// HTTP endpoint probes.
@@ -976,9 +982,9 @@ pub fn load(path: &str) -> Result<GuardianConfig, ConfigError> {
     // Asking for systemd monitoring and naming nothing to watch would start a
     // daemon that reports healthy while the units went unwatched.
     if config.systemd.enabled {
-        if config.systemd.units.is_empty() {
+        if config.systemd.units.is_empty() && config.systemd.result_units.is_empty() {
             return Err(ConfigError::Invalid {
-                details: "systemd.enabled is true but systemd.units is empty".to_string(),
+                details: "systemd.enabled is true but systemd.units and systemd.result_units are both empty".to_string(),
             });
         }
 
@@ -988,6 +994,14 @@ pub fn load(path: &str) -> Result<GuardianConfig, ConfigError> {
             if !seen.insert(unit.as_str()) {
                 return Err(ConfigError::Invalid {
                     details: format!("systemd unit {unit:?} is declared twice"),
+                });
+            }
+        }
+        for unit in &config.systemd.result_units {
+            validate_safe_identifier("systemd result unit", unit)?;
+            if !seen.insert(unit.as_str()) {
+                return Err(ConfigError::Invalid {
+                    details: format!("systemd result unit {unit:?} is declared twice"),
                 });
             }
         }
@@ -1730,12 +1744,63 @@ postgres:
     }
 
     #[test]
+    fn systemd_enabled_with_both_unit_lists_empty_is_rejected() {
+        let yaml =
+            format!("{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units: []\n  result_units: []\n");
+
+        let error = load_from_temp(&yaml).expect_err("both unit lists empty must be fatal");
+
+        assert!(
+            error.to_string().contains("result_units") && error.to_string().contains("units"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn systemd_enabled_with_only_result_units_is_accepted() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  result_units:\n    - oranpi-backup-prune.service\n"
+        );
+
+        let config = load_from_temp(&yaml).expect("only result units is a valid config");
+
+        assert!(config.systemd.enabled);
+        assert!(config.systemd.units.is_empty());
+        assert_eq!(
+            config.systemd.result_units,
+            vec!["oranpi-backup-prune.service".to_string()]
+        );
+    }
+
+    #[test]
     fn duplicate_systemd_units_are_rejected() {
         let yaml = format!(
             "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units:\n    - docker.service\n    - docker.service\n"
         );
 
         let error = load_from_temp(&yaml).expect_err("a duplicate unit must be fatal");
+
+        assert!(error.to_string().contains("twice"), "error was: {error}");
+    }
+
+    #[test]
+    fn duplicate_systemd_unit_across_lists_is_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  units:\n    - oranpi-backup.service\n  result_units:\n    - oranpi-backup.service\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a unit in both lists must be fatal");
+
+        assert!(error.to_string().contains("twice"), "error was: {error}");
+    }
+
+    #[test]
+    fn duplicate_systemd_result_units_are_rejected() {
+        let yaml = format!(
+            "{LEGACY_YAML}\nsystemd:\n  enabled: true\n  result_units:\n    - oranpi-backup.service\n    - oranpi-backup.service\n"
+        );
+
+        let error = load_from_temp(&yaml).expect_err("a duplicate result unit must be fatal");
 
         assert!(error.to_string().contains("twice"), "error was: {error}");
     }

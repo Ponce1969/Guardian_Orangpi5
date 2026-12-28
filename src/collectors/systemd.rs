@@ -36,6 +36,12 @@ pub trait SystemdApi: Send + Sync {
     /// `Err` means the state could not be read — no bus, unknown unit — and the
     /// collector reports it as down.
     async fn active_state(&self, unit: &str) -> Result<String, String>;
+
+    /// Read the `Result` property of one oneshot unit.
+    ///
+    /// `Err` means the result could not be read and the collector reports it as
+    /// down with an unknown state.
+    async fn result(&self, unit: &str) -> Result<String, String>;
 }
 
 /// Map a raw `ActiveState` to the alert scale (S8).
@@ -50,6 +56,18 @@ pub fn state_level(active_state: &str) -> f64 {
     }
 }
 
+/// Map a raw oneshot `Result` to the alert scale (S11).
+///
+/// Only `success` is healthy; any other value (`exit-code`, `timeout`, …)
+/// means the job that was supposed to run did not finish cleanly.
+pub fn result_level(result: &str) -> f64 {
+    if result == "success" {
+        LEVEL_ACTIVE
+    } else {
+        LEVEL_DOWN
+    }
+}
+
 /// Collects systemd unit state as a per-unit level.
 ///
 /// # Ownership Rules
@@ -59,6 +77,7 @@ pub fn state_level(active_state: &str) -> f64 {
 pub struct SystemdCollector {
     api: Box<dyn SystemdApi>,
     units: Vec<String>,
+    result_units: Vec<String>,
     probe_timeout: Duration,
 }
 
@@ -68,6 +87,7 @@ impl SystemdCollector {
         Self {
             api: Box::new(DbusSystemd),
             units: config.units.clone(),
+            result_units: config.result_units.clone(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
@@ -79,8 +99,18 @@ impl SystemdCollector {
         Self {
             api,
             units: units.iter().map(|unit| (*unit).to_string()).collect(),
+            result_units: Vec::new(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
+    }
+
+    /// Add oneshot units whose `Result` property is watched.
+    pub fn with_result_units(mut self, result_units: &[&str]) -> Self {
+        self.result_units = result_units
+            .iter()
+            .map(|unit| (*unit).to_string())
+            .collect();
+        self
     }
 
     /// Override the per-unit query deadline.
@@ -116,6 +146,33 @@ impl SystemdCollector {
             .with_label("instance", unit.to_string())
             .with_label("state", state)
     }
+
+    async fn result_snapshot_for(&self, unit: &str) -> MetricSnapshot {
+        let result = match tokio::time::timeout(self.probe_timeout, self.api.result(unit)).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(reason)) => {
+                debug!(unit = %unit, reason = %reason, "systemd unit result unreadable");
+                "unknown".to_string()
+            }
+            Err(_) => {
+                debug!(
+                    unit = %unit,
+                    timeout_ms = self.probe_timeout.as_millis(),
+                    "systemd unit result query timed out"
+                );
+                "unknown".to_string()
+            }
+        };
+
+        let level = result_level(&result);
+        if level >= LEVEL_DOWN {
+            warn!(unit = %unit, result = %result, "systemd oneshot unit did not succeed");
+        }
+
+        MetricSnapshot::new(MetricKind::SystemdUnitState, level)
+            .with_label("instance", unit.to_string())
+            .with_label("state", result)
+    }
 }
 
 #[async_trait]
@@ -137,9 +194,12 @@ impl Collector for SystemdCollector {
 
     /// One snapshot per watched unit, all from one cycle.
     async fn collect_all(&self) -> Result<Vec<MetricSnapshot>, CollectorError> {
-        let mut snapshots = Vec::with_capacity(self.units.len());
+        let mut snapshots = Vec::with_capacity(self.units.len() + self.result_units.len());
         for unit in &self.units {
             snapshots.push(self.snapshot_for(unit).await);
+        }
+        for unit in &self.result_units {
+            snapshots.push(self.result_snapshot_for(unit).await);
         }
 
         debug!(units = snapshots.len(), "systemd unit states collected");
@@ -170,6 +230,30 @@ trait SystemdManager {
 trait SystemdUnit {
     #[zbus(property)]
     fn active_state(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn result(&self) -> zbus::Result<String>;
+}
+
+#[cfg(target_os = "linux")]
+async fn unit_proxy<'a>(
+    connection: &'a zbus::Connection,
+    unit: &str,
+) -> Result<SystemdUnitProxy<'a>, String> {
+    let manager = SystemdManagerProxy::new(connection)
+        .await
+        .map_err(|e| format!("systemd manager proxy: {e}"))?;
+
+    let path = manager
+        .get_unit(unit)
+        .await
+        .map_err(|e| format!("GetUnit({unit}): {e}"))?;
+
+    SystemdUnitProxy::builder(connection)
+        .path(path)
+        .build()
+        .await
+        .map_err(|e| format!("unit proxy for {unit}: {e}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -183,20 +267,7 @@ impl SystemdApi for DbusSystemd {
             .await
             .map_err(|e| format!("system bus unavailable: {e}"))?;
 
-        let manager = SystemdManagerProxy::new(&connection)
-            .await
-            .map_err(|e| format!("systemd manager proxy: {e}"))?;
-
-        let path = manager
-            .get_unit(unit)
-            .await
-            .map_err(|e| format!("GetUnit({unit}): {e}"))?;
-
-        let unit_proxy = SystemdUnitProxy::builder(&connection)
-            .path(path)
-            .build()
-            .await
-            .map_err(|e| format!("unit proxy for {unit}: {e}"))?;
+        let unit_proxy = unit_proxy(&connection, unit).await?;
 
         let state = unit_proxy
             .active_state()
@@ -204,6 +275,21 @@ impl SystemdApi for DbusSystemd {
             .map_err(|e| format!("ActiveState({unit}): {e}"))?;
 
         Ok(state)
+    }
+
+    async fn result(&self, unit: &str) -> Result<String, String> {
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|e| format!("system bus unavailable: {e}"))?;
+
+        let unit_proxy = unit_proxy(&connection, unit).await?;
+
+        let result = unit_proxy
+            .result()
+            .await
+            .map_err(|e| format!("Result({unit}): {e}"))?;
+
+        Ok(result)
     }
 }
 
@@ -218,6 +304,12 @@ impl SystemdApi for DbusSystemd {
             "systemd D-Bus is only available on Linux (asked for {unit})"
         ))
     }
+
+    async fn result(&self, unit: &str) -> Result<String, String> {
+        Err(format!(
+            "systemd D-Bus is only available on Linux (asked for {unit})"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +319,7 @@ mod tests {
 
     struct FakeSystemd {
         states: HashMap<String, String>,
+        results: HashMap<String, String>,
     }
 
     impl FakeSystemd {
@@ -235,6 +328,20 @@ mod tests {
                 states: states
                     .iter()
                     .map(|(unit, state)| ((*unit).to_string(), (*state).to_string()))
+                    .collect(),
+                results: HashMap::new(),
+            }
+        }
+
+        fn with_results(states: &[(&str, &str)], results: &[(&str, &str)]) -> Self {
+            Self {
+                states: states
+                    .iter()
+                    .map(|(unit, state)| ((*unit).to_string(), (*state).to_string()))
+                    .collect(),
+                results: results
+                    .iter()
+                    .map(|(unit, result)| ((*unit).to_string(), (*result).to_string()))
                     .collect(),
             }
         }
@@ -248,6 +355,13 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("unit {unit} not found"))
         }
+
+        async fn result(&self, unit: &str) -> Result<String, String> {
+            self.results
+                .get(unit)
+                .cloned()
+                .ok_or_else(|| format!("result for {unit} not found"))
+        }
     }
 
     struct SlowSystemd;
@@ -257,6 +371,11 @@ mod tests {
         async fn active_state(&self, _unit: &str) -> Result<String, String> {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok("active".to_string())
+        }
+
+        async fn result(&self, _unit: &str) -> Result<String, String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok("success".to_string())
         }
     }
 
@@ -351,6 +470,100 @@ mod tests {
 
         let snapshot = collector.collect().await.expect("collector succeeds");
 
+        assert_eq!(snapshot.value, 0.0);
+    }
+
+    #[test]
+    fn result_level_maps_only_success_to_zero() {
+        assert_eq!(result_level("success"), 0.0);
+        assert_eq!(result_level("exit-code"), 2.0);
+        assert_eq!(result_level("timeout"), 2.0);
+        assert_eq!(result_level("whatever"), 2.0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_oneshot_reports_exit_code_and_the_unit_name() {
+        let api = FakeSystemd::with_results(&[], &[("oranpi-backup-prune.service", "exit-code")]);
+        let collector = SystemdCollector::with_api(Box::new(api), &[])
+            .with_result_units(&["oranpi-backup-prune.service"]);
+
+        let snapshots = collector.collect_all().await.expect("collector succeeds");
+
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].value, 2.0);
+        assert_eq!(snapshots[0].labels["state"], "exit-code");
+        assert_eq!(
+            snapshots[0].labels["instance"],
+            "oranpi-backup-prune.service"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_oneshot_reports_zero() {
+        let api = FakeSystemd::with_results(&[], &[("oranpi-backup.service", "success")]);
+        let collector = SystemdCollector::with_api(Box::new(api), &[])
+            .with_result_units(&["oranpi-backup.service"]);
+
+        let snapshots = collector.collect_all().await.expect("collector succeeds");
+
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].value, 0.0);
+        assert_eq!(snapshots[0].labels["state"], "success");
+        assert_eq!(snapshots[0].labels["instance"], "oranpi-backup.service");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_oneshot_reports_unknown_down() {
+        let api = FakeSystemd::with_results(&[], &[]);
+        let collector =
+            SystemdCollector::with_api(Box::new(api), &[]).with_result_units(&["ghost.service"]);
+
+        let snapshots = collector.collect_all().await.expect("collector succeeds");
+
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].value, 2.0);
+        assert_eq!(snapshots[0].labels["state"], "unknown");
+        assert_eq!(snapshots[0].labels["instance"], "ghost.service");
+    }
+
+    #[tokio::test]
+    async fn active_state_and_result_units_each_get_a_snapshot_in_one_cycle() {
+        let api = FakeSystemd::with_results(
+            &[("docker.service", "active")],
+            &[("oranpi-backup.service", "success")],
+        );
+        let collector = SystemdCollector::with_api(Box::new(api), &["docker.service"])
+            .with_result_units(&["oranpi-backup.service"]);
+
+        let snapshots = collector.collect_all().await.expect("collector succeeds");
+
+        assert_eq!(snapshots.len(), 2);
+        let docker = snapshots
+            .iter()
+            .find(|snapshot| snapshot.labels["instance"] == "docker.service")
+            .expect("the active-state unit is present");
+        let backup = snapshots
+            .iter()
+            .find(|snapshot| snapshot.labels["instance"] == "oranpi-backup.service")
+            .expect("the result unit is present");
+        assert_eq!(docker.value, 0.0);
+        assert_eq!(docker.labels["state"], "active");
+        assert_eq!(backup.value, 0.0);
+        assert_eq!(backup.labels["state"], "success");
+    }
+
+    #[tokio::test]
+    async fn collect_still_returns_the_first_snapshot_with_result_units() {
+        let api = FakeSystemd::with_results(
+            &[("docker.service", "active")],
+            &[("oranpi-backup.service", "exit-code")],
+        );
+        let collector = SystemdCollector::with_api(Box::new(api), &["docker.service"])
+            .with_result_units(&["oranpi-backup.service"]);
+
+        let snapshot = collector.collect().await.expect("collector succeeds");
+
+        assert_eq!(snapshot.labels["instance"], "docker.service");
         assert_eq!(snapshot.value, 0.0);
     }
 }

@@ -78,6 +78,22 @@ fn the_shipped_configuration_loads_and_its_tasks_are_runnable() {
         );
     }
 
+    assert_eq!(
+        config.systemd.result_units.len(),
+        2,
+        "the shipped configuration watches two oneshot result units"
+    );
+    for unit in ["oranpi-backup-prune.service", "oranpi-backup.service"] {
+        assert!(
+            config
+                .systemd
+                .result_units
+                .iter()
+                .any(|watched| watched == unit),
+            "the shipped configuration must watch result unit {unit}"
+        );
+    }
+
     assert!(
         config.http.enabled,
         "the shipped configuration probes HTTP endpoints"
