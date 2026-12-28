@@ -230,30 +230,33 @@ trait SystemdManager {
 trait SystemdUnit {
     #[zbus(property)]
     fn active_state(&self) -> zbus::Result<String>;
+}
 
+/// `Result` lives on the Service interface: the Unit interface has no such
+/// property, and asking it there reads as unreadable instead of failed.
+#[cfg(target_os = "linux")]
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Service",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait SystemdService {
     #[zbus(property)]
     fn result(&self) -> zbus::Result<String>;
 }
 
 #[cfg(target_os = "linux")]
-async fn unit_proxy<'a>(
-    connection: &'a zbus::Connection,
+async fn unit_path(
+    connection: &zbus::Connection,
     unit: &str,
-) -> Result<SystemdUnitProxy<'a>, String> {
+) -> Result<zbus::OwnedObjectPath, String> {
     let manager = SystemdManagerProxy::new(connection)
         .await
         .map_err(|e| format!("systemd manager proxy: {e}"))?;
 
-    let path = manager
+    manager
         .get_unit(unit)
         .await
-        .map_err(|e| format!("GetUnit({unit}): {e}"))?;
-
-    SystemdUnitProxy::builder(connection)
-        .path(path)
-        .build()
-        .await
-        .map_err(|e| format!("unit proxy for {unit}: {e}"))
+        .map_err(|e| format!("GetUnit({unit}): {e}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -267,7 +270,12 @@ impl SystemdApi for DbusSystemd {
             .await
             .map_err(|e| format!("system bus unavailable: {e}"))?;
 
-        let unit_proxy = unit_proxy(&connection, unit).await?;
+        let path = unit_path(&connection, unit).await?;
+        let unit_proxy = SystemdUnitProxy::builder(&connection)
+            .path(path)
+            .build()
+            .await
+            .map_err(|e| format!("unit proxy for {unit}: {e}"))?;
 
         let state = unit_proxy
             .active_state()
@@ -282,9 +290,14 @@ impl SystemdApi for DbusSystemd {
             .await
             .map_err(|e| format!("system bus unavailable: {e}"))?;
 
-        let unit_proxy = unit_proxy(&connection, unit).await?;
+        let path = unit_path(&connection, unit).await?;
+        let service_proxy = SystemdServiceProxy::builder(&connection)
+            .path(path)
+            .build()
+            .await
+            .map_err(|e| format!("service proxy for {unit}: {e}"))?;
 
-        let result = unit_proxy
+        let result = service_proxy
             .result()
             .await
             .map_err(|e| format!("Result({unit}): {e}"))?;
