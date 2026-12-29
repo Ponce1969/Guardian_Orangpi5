@@ -29,10 +29,11 @@ thresholds:
   backup_age_warning: 26
   backup_age_critical: 50
 
-# Reading the Docker socket makes the service user a member of the docker group,
-# which is root-equivalent, so a hardened host leaves this off.
+# Reading the Docker socket requires the service user in the docker group, which
+# is root-equivalent. Operator-approved on gonpatri for container health metrics;
+# the unit therefore carries SupplementaryGroups=docker.
 docker:
-  enabled: false
+  enabled: true
 
 notification:
   discord:

@@ -11,6 +11,9 @@ StartLimitBurst=3
 Type=simple
 User=guardianrs
 Group=guardianrs
+# Docker socket access for the docker collector (operator-approved: the docker
+# group is root-equivalent; the shipped config enables docker.enabled).
+SupplementaryGroups=docker
 WorkingDirectory=/opt/guardianrs
 ExecStart=/opt/guardianrs/guardian-rs
 EnvironmentFile=-/opt/guardianrs/.env

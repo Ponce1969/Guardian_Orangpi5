@@ -189,8 +189,8 @@ fn systemd_unit_enforces_umask_and_minimal_writable_paths() {
     );
 
     assert!(
-        !unit.contains("SupplementaryGroups=docker"),
-        "docker group is root-equivalent and must not be enabled in the default unit"
+        unit.contains("SupplementaryGroups=docker"),
+        "the shipped config enables the docker collector, so the unit must grant the docker group"
     );
 
     let rw_line = unit
