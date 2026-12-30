@@ -28,6 +28,12 @@ thresholds:
   # Age in hours of the newest backup artifact. A daily backup runs every 24h.
   backup_age_warning: 26
   backup_age_critical: 50
+  # Docker: unhealthy container count, and total GB the daemon holds on disk.
+  # Measured on gonpatri 2026-12-29: ~184 GB (images 43 + volumes 104 + build cache 36).
+  docker_unhealthy_warning: 1
+  docker_unhealthy_critical: 2
+  docker_disk_warning: 250
+  docker_disk_critical: 400
 
 # Reading the Docker socket requires the service user in the docker group, which
 # is root-equivalent. Operator-approved on gonpatri for container health metrics;

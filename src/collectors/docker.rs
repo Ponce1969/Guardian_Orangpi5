@@ -14,7 +14,8 @@
 //! logs and retries on the next cycle. A daemon that answers the container list
 //! but not the disk query still reports container health.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
@@ -26,7 +27,17 @@ use crate::metrics::{MetricKind, MetricSnapshot};
 pub const DOCKER_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default deadline for scanning Docker disk usage (`I2.1`).
-pub const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(15);
+///
+/// The scan walks every image, container, volume and build-cache entry; on a
+/// host with ~180 GB of Docker data it measured ~44 s, so the deadline leaves
+/// headroom instead of cancelling the scan on every cycle.
+pub const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the disk-usage scan is allowed to run.
+///
+/// The scan is far slower than the poll interval, so it is refreshed
+/// periodically and the last successful value is reused between refreshes.
+pub const DOCKER_DF_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
 /// The state of one container, reduced to what the guardian reacts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +103,15 @@ pub struct DockerCollector {
     api: Box<dyn DockerApi>,
     list_timeout: Duration,
     df_timeout: Duration,
+    df_refresh_interval: Duration,
+    df_state: Mutex<DiskUsageState>,
+}
+
+/// Last disk-usage scan: when it was attempted and the last successful value.
+#[derive(Default)]
+struct DiskUsageState {
+    last_attempt: Option<Instant>,
+    value: Option<DockerDiskUsage>,
 }
 
 impl DockerCollector {
@@ -109,6 +129,8 @@ impl DockerCollector {
             api,
             list_timeout: DOCKER_LIST_TIMEOUT,
             df_timeout: DOCKER_DF_TIMEOUT,
+            df_refresh_interval: DOCKER_DF_REFRESH_INTERVAL,
+            df_state: Mutex::new(DiskUsageState::default()),
         }
     }
 
@@ -117,6 +139,19 @@ impl DockerCollector {
         self.list_timeout = list;
         self.df_timeout = df;
         self
+    }
+
+    /// Override how often the disk-usage scan may run (used by tests).
+    pub fn with_df_refresh_interval(mut self, interval: Duration) -> Self {
+        self.df_refresh_interval = interval;
+        self
+    }
+
+    /// Lock the disk-usage state, recovering from a poisoned mutex.
+    fn disk_state(&self) -> std::sync::MutexGuard<'_, DiskUsageState> {
+        self.df_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Classify a container from the daemon's lifecycle state and status text.
@@ -232,19 +267,53 @@ impl Collector for DockerCollector {
 
         let mut snapshots = vec![Self::containers_snapshot(&containers)];
 
-        // Disk usage is secondary: a daemon that answers the container list but
-        // not the disk query still leaves the operator with the health signal.
-        match tokio::time::timeout(self.df_timeout, self.api.disk_usage()).await {
-            Ok(Ok(usage)) => snapshots.push(Self::disk_snapshot(&usage)),
-            Ok(Err(reason)) => {
-                warn!(reason = %reason, "Docker disk usage unavailable this cycle");
+        // Disk usage is secondary and expensive: a daemon that answers the
+        // container list but not the disk query still leaves the operator with
+        // the health signal. The scan is refreshed at most once per
+        // `df_refresh_interval`; between refreshes the last value is reused so
+        // the metric stays present instead of flapping.
+        let now = Instant::now();
+        let refresh_due = {
+            let state = self.disk_state();
+            match state.last_attempt {
+                None => true,
+                Some(last) => now.duration_since(last) >= self.df_refresh_interval,
             }
-            Err(_) => {
-                warn!(
-                    timeout_ms = self.df_timeout.as_millis(),
-                    "Docker disk usage timed out this cycle"
-                );
+        };
+
+        let mut disk_snapshot = None;
+        if refresh_due {
+            {
+                let mut state = self.disk_state();
+                state.last_attempt = Some(now);
             }
+            match tokio::time::timeout(self.df_timeout, self.api.disk_usage()).await {
+                Ok(Ok(usage)) => {
+                    {
+                        let mut state = self.disk_state();
+                        state.value = Some(usage);
+                    }
+                    disk_snapshot = Some(Self::disk_snapshot(&usage));
+                }
+                Ok(Err(reason)) => {
+                    warn!(reason = %reason, "Docker disk usage unavailable this cycle");
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_ms = self.df_timeout.as_millis(),
+                        "Docker disk usage timed out this cycle"
+                    );
+                }
+            }
+        }
+        if disk_snapshot.is_none() {
+            let cached = self.disk_state().value;
+            if let Some(usage) = cached {
+                disk_snapshot = Some(Self::disk_snapshot(&usage));
+            }
+        }
+        if let Some(snapshot) = disk_snapshot {
+            snapshots.push(snapshot);
         }
 
         debug!(
@@ -602,5 +671,97 @@ mod tests {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].kind, MetricKind::DockerUnhealthyContainers);
         assert_eq!(snapshots[0].value, 1.0);
+    }
+
+    struct CountingDocker {
+        disk: Mutex<Vec<Result<DockerDiskUsage, String>>>,
+        disk_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        containers: Vec<Container>,
+    }
+
+    #[async_trait]
+    impl DockerApi for CountingDocker {
+        async fn containers(&self) -> Result<Vec<Container>, String> {
+            Ok(self.containers.clone())
+        }
+
+        async fn disk_usage(&self) -> Result<DockerDiskUsage, String> {
+            self.disk_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut disk = self
+                .disk
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if disk.len() > 1 {
+                disk.remove(0)
+            } else {
+                disk[0].clone()
+            }
+        }
+    }
+
+    fn counting_docker(
+        disk: Vec<Result<DockerDiskUsage, String>>,
+    ) -> (
+        CountingDocker,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let docker = CountingDocker {
+            disk: Mutex::new(disk),
+            disk_calls: calls.clone(),
+            containers: vec![container("db", ContainerState::Unhealthy)],
+        };
+        (docker, calls)
+    }
+
+    #[tokio::test]
+    async fn disk_usage_is_scanned_once_per_refresh_interval() {
+        let (docker, calls) = counting_docker(vec![Ok(DockerDiskUsage {
+            images_gb: 3.0,
+            ..Default::default()
+        })]);
+        let collector = DockerCollector::with_api(Box::new(docker));
+
+        let first = collector.collect_all().await.expect("first cycle");
+        let second = collector.collect_all().await.expect("second cycle");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the scan must not run again before the refresh interval"
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[1].kind, MetricKind::DockerDiskUsed);
+        assert_eq!(second[1].value, 3.0);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_the_last_known_disk_usage() {
+        let (docker, calls) = counting_docker(vec![
+            Ok(DockerDiskUsage {
+                images_gb: 3.0,
+                ..Default::default()
+            }),
+            Err("df timed out".to_string()),
+        ]);
+        let collector =
+            DockerCollector::with_api(Box::new(docker)).with_df_refresh_interval(Duration::ZERO);
+
+        let _ = collector.collect_all().await.expect("first cycle");
+        let second = collector.collect_all().await.expect("second cycle");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a due refresh is retried"
+        );
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[1].kind, MetricKind::DockerDiskUsed);
+        assert_eq!(
+            second[1].value, 3.0,
+            "the stale value is reused while the refresh fails"
+        );
     }
 }
